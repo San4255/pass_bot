@@ -20,6 +20,8 @@
 const { default: makeWASocket,
         useMultiFileAuthState,
         DisconnectReason,
+        fetchLatestBaileysVersion,
+        fetchLatestWaWebVersion,
         generateForwardMessageContent,
         generateWAMessageFromContent
       } = require('@whiskeysockets/baileys')
@@ -35,8 +37,8 @@ const AUTH_DIR = './auth_info'
 const WATCHED_FILE = path.join(__dirname, 'watched.json')
 
 const USERS_FILE = path.join(__dirname, 'users.json')
-const MAX_USERS = 5                    // users.json mein isse zyada ho to bhi sirf pehle 5 chalenge
-const REDEEM_DELAY_MS = 2 * 1000      // redeem request se pehle 30 second ka wait
+const MAX_USERS = 8                    // users.json mein isse zyada ho to bhi sirf pehle 5 chalenge
+const REDEEM_DELAY_MS = 15 * 1000      // redeem request se pehle 30 second ka wait
 const HISTORY_REDEEM_WINDOW_MS = 10 * 60 * 1000   // reconnect ke turant baad backlog mein aaya message itna purana tak ho to bhi redeem chalega (isse purana ho to ignore)
 const HISTORY_FORWARD_WINDOW_MS = 5 * 1000       // reconnect ke turant baad backlog mein aaya message itna purana tak ho to forward bhi hoga (isse purana ho to forward nahi hoga)
 
@@ -768,11 +770,22 @@ async function handleInitialConnectionFailure() {
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
 
-    const sock = makeWASocket({
-        auth: state,
-        printQRInTerminal: true,
-        logger: pino({ level: 'silent' })
-    })
+let version
+try {
+    const r = await fetchLatestWaWebVersion()      // live WhatsApp Web se
+    version = r.version
+    console.log('📦 WA Web version:', version.join('.'), '| isLatest:', r.isLatest)
+} catch (e) {
+    console.log('⚠️ WaWeb version fetch fail, fallback use ho raha hai')
+    version = (await fetchLatestBaileysVersion()).version
+}
+
+const sock = makeWASocket({
+    version,
+    auth: state,
+    printQRInTerminal: true,
+    logger: pino({ level: 'silent' })
+})
 
     sock.ev.on('creds.update', saveCreds)
 
@@ -785,6 +798,8 @@ async function startBot() {
         }
 
         if (connection === 'close') {
+                const code = update.lastDisconnect?.error?.output?.statusCode
+    console.log('🔍 Disconnect code:', code, '|', update.lastDisconnect?.error?.message)
             if (LIST_MODE || CHANNEL_MODE) return   // in modes mein reconnect ki zaroorat nahi
 
             if (hasEverConnected) {
