@@ -22,6 +22,7 @@ const { default: makeWASocket,
         DisconnectReason,
         fetchLatestBaileysVersion,
         fetchLatestWaWebVersion,
+        proto,
         generateForwardMessageContent,
         generateWAMessageFromContent
       } = require('@whiskeysockets/baileys')
@@ -526,6 +527,98 @@ async function forwardMessage(sock, destJid, msg, sourceJid, channelName) {
     }
 }
 
+// ---- Channel fallback: live_updates notification mein text nahi aata ----
+const CHANNEL_FALLBACK_EMIT = true   // pehle false: sirf print. Sahi dikhe to true karo.
+const CHANNEL_POLL_MS = 15000         // kitni der mein latest messages check ho
+const CHANNEL_RESUB_MS = 120000       // kitni der mein subscription refresh ho
+const seenChannelMsgs = new Set()
+
+function findNodes(node, tag, out = []) {
+    if (!node || typeof node !== 'object') return out
+    if (node.tag === tag) out.push(node)
+    if (Array.isArray(node.content)) node.content.forEach(c => findNodes(c, tag, out))
+    return out
+}
+
+async function fetchChannelLatest(sock, jid, count = 5) {
+    return sock.query({
+        tag: 'iq',
+        attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'newsletter' },
+        content: [{ tag: 'messages', attrs: { type: 'jid', jid, count: String(count) } }]
+    }, 15000)
+}
+
+// resp mein jo messages pehle nahi dekhe, unhe process karo (seedOnly=true: sirf yaad rakho)
+function processChannelResp(sock, jid, resp, source, seedOnly = false) {
+    for (const node of findNodes(resp, 'message')) {
+        const sid = String(node.attrs?.server_id || '')
+        if (!sid) continue
+        const key = `${jid}:${sid}`
+        if (seenChannelMsgs.has(key)) continue
+        seenChannelMsgs.add(key)
+        if (seedOnly) continue
+
+        const pt = findNodes(node, 'plaintext')[0]
+        if (!pt || !pt.content) { console.log(`⚠️ [${source}] server_id ${sid}: plaintext nahi mila`); continue }
+
+        const msgJson = proto.Message.decode(pt.content).toJSON()
+        const txt = msgJson.conversation || msgJson.extendedTextMessage?.text || msgJson.imageMessage?.caption || ''
+        console.log(`🧪 [${source}] naya channel message (server_id ${sid}): "${txt}"`)
+
+        if (CHANNEL_FALLBACK_EMIT) {
+            const full = {
+                key: { remoteJid: jid, id: String(node.attrs.id || sid), fromMe: false },
+                message: msgJson,
+                messageTimestamp: Number(node.attrs.t) || Math.floor(Date.now() / 1000),
+                newsletterServerId: sid
+            }
+            sock.ev.emit('messages.upsert', { messages: [full], type: 'notify' })
+        }
+    }
+}
+
+function setupChannelFallback(sock, watched) {
+    // 1) Pehle purane messages ko "dekha hua" mark karo (replay se bachne ke liye)
+    const seeded = (async () => {
+        for (const jid of watched.channels) {
+            try {
+                processChannelResp(sock, jid, await fetchChannelLatest(sock, jid), 'seed', true)
+            } catch (e) { console.log(`⚠️ seed fail (${jid}): ${e.message}`) }
+        }
+        console.log('🧪 Channel fallback taiyaar (polling + notification)')
+    })()
+
+    // 2) Push: notification aate hi fetch karo
+    sock.ws.on('CB:notification', async (node) => {
+        try {
+            if (node.attrs?.type !== 'newsletter') return
+            const jid = node.attrs.from
+            if (!watched.channels.includes(jid)) return
+            if (findNodes(node, 'plaintext').length) return
+            await seeded
+            processChannelResp(sock, jid, await fetchChannelLatest(sock, jid), 'push')
+        } catch (e) { console.log('❌ channel push error:', e.message) }
+    })
+
+    // 3) Pull: har CHANNEL_POLL_MS par check + har CHANNEL_RESUB_MS par re-subscribe
+    ;(async () => {
+        await seeded
+        let lastSub = Date.now()
+        while (!(sock.ws?.isClosed || sock.ws?.isClosing)) {
+            await new Promise(r => setTimeout(r, CHANNEL_POLL_MS))
+            for (const jid of watched.channels) {
+                try {
+                    if (Date.now() - lastSub >= CHANNEL_RESUB_MS) {
+                        const r = await sock.subscribeNewsletterUpdates(jid)
+                        console.log(`📡 re-subscribe ok (${jid})`, r?.duration ? `duration:${r.duration}s` : '')
+                    }
+                    processChannelResp(sock, jid, await fetchChannelLatest(sock, jid), 'poll')
+                } catch (e) { console.log(`⚠️ poll/resub error (${jid}): ${e.message}`) }
+            }
+            if (Date.now() - lastSub >= CHANNEL_RESUB_MS) lastSub = Date.now()
+        }
+    })()
+}
 
 // ------------------------------------------------------------
 // startWatcher(): watched JID ke messages par nazar rakhta hai.
@@ -553,34 +646,39 @@ async function startWatcher(sock) {
             console.log(`⚠️ Channel subscribe fail (${jid}):`, err.message)
         }
     }
+       setupChannelFallback(sock, watched)
+
+       // 💓 Heartbeat (test ke liye)
+    let _frames = 0
+    sock.ws.on('message', () => { _frames++ })
+    setInterval(() => console.log(`💓 ${new Date().toLocaleTimeString()} | server se data aaya: ${_frames} baar`), 30000)
 
     sock.ev.on('messages.upsert', ({ messages, type }) => {
         const isLive = type === 'notify'   // 'notify' = abhi live aaya message
 
-        for (const msg of messages) {
-            if (!msg.message) continue
+            for (const msg of messages) {
+    const _age = Math.round((Date.now() - Number(msg.messageTimestamp || 0) * 1000) / 1000)
+    console.log(`📩 [${type}] ${msg.key.remoteJid} | age:${_age}s | keys:${Object.keys(msg.message || {}).join(',')}`)
 
-            // Person ke liye kabhi @lid aata hai, isliye alt JID bhi check karte hain
-            const candidates = [msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.participantAlt]
-            const matchedJid = candidates.find(j => j && watched.jids.has(j))
-            if (!matchedJid) continue
+    if (!msg.message) { console.log('   ⏭️ message decrypt nahi hua (msg.message khali)'); continue }
 
-            if (!isLive) {
-                // Backlog/history-sync wala message (jaise reconnect ke turant
-                // baad ka case: internet gaya, code aaya, wapas connect hua to
-                // yeh message history mein aaya). HISTORY_REDEEM_WINDOW_MS se
-                // zyada purana ho to bilkul ignore - bahut purana code chalne
-                // se bachne ke liye.
-                const msgTimeMs = Number(msg.messageTimestamp || 0) * 1000
-                const ageMs = Date.now() - msgTimeMs
-                if (!msgTimeMs || ageMs > HISTORY_REDEEM_WINDOW_MS) continue
-            }
+    const candidates = [msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.participantAlt]
+    const matchedJid = candidates.find(j => j && watched.jids.has(j))
+    if (!matchedJid) { console.log('   ⏭️ JID watched list mein nahi hai'); continue }
 
-            const text = msg.message.conversation
-                || msg.message.extendedTextMessage?.text
-                || msg.message.imageMessage?.caption
-                || ''
-            if (!text || !watched.trigger.test(text)) continue
+    if (!isLive) {
+        const msgTimeMs = Number(msg.messageTimestamp || 0) * 1000
+        const ageMs = Date.now() - msgTimeMs
+        if (!msgTimeMs || ageMs > HISTORY_REDEEM_WINDOW_MS) { console.log('   ⏭️ backlog hai aur 10 min se purana'); continue }
+    }
+
+    const text = msg.message.conversation
+        || msg.message.extendedTextMessage?.text
+        || msg.message.imageMessage?.caption
+        || ''
+    console.log(`   📝 text: "${text.slice(0, 80)}"`)
+    if (!text) { console.log('   ⏭️ text khali mila (message type alag hai)'); continue }
+    if (!watched.trigger.test(text)) { console.log(`   ⏭️ regex match nahi hua | regex: ${watched.trigger}`); continue }
 
             const triggerAll = new RegExp(watched.trigger.source, 'g')
             const output = (text.match(triggerAll) || []).flatMap(m => m.match(watched.extract) || [])
@@ -784,10 +882,13 @@ const sock = makeWASocket({
     version,
     auth: state,
     printQRInTerminal: true,
-    logger: pino({ level: 'silent' })
+    logger: pino({ level: 'warn' })
 })
 
     sock.ev.on('creds.update', saveCreds)
+
+   sock.ws.on('CB:message', (n) => console.log('🔔 RAW message aaya:', n.attrs?.from, '|', n.attrs?.participant || '-'))
+sock.ev.on('messages.upsert', ({ type, messages }) => console.log('⬆️ upsert event:', type, messages.length))
 
     sock.ev.on('connection.update', async (update) => {
         const { connection, qr } = update
