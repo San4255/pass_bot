@@ -660,7 +660,10 @@ async function startWatcher(sock) {
     const _age = Math.round((Date.now() - Number(msg.messageTimestamp || 0) * 1000) / 1000)
     console.log(`📩 [${type}] ${msg.key.remoteJid} | age:${_age}s | keys:${Object.keys(msg.message || {}).join(',')}`)
 
-    if (!msg.message) { console.log('   ⏭️ message decrypt nahi hua (msg.message khali)'); continue }
+    if (!msg.message) {
+    console.log(`   ⏭️ decrypt fail | group:${msg.key.remoteJid} | sender:${msg.key.participantAlt || msg.key.participant} | stub:${msg.messageStubType}`)
+    continue
+    }
 
     const candidates = [msg.key.remoteJid, msg.key.remoteJidAlt, msg.key.participantAlt]
     const matchedJid = candidates.find(j => j && watched.jids.has(j))
